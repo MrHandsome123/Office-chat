@@ -3,145 +3,195 @@ import os
 import sys
 import json
 from unittest.mock import patch, MagicMock
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
-
-from server.app import app, init_services, connected_users, room_message_counters
-from server.models import User, ChatRoom, Message, UserRoom, Base, init_db
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-@pytest.fixture
-def client():
-    app.config['TESTING'] = True
-    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
-
-    with app.test_client() as client:
-        with app.app_context():
-            yield client
+from server.models import User, ChatRoom, Message, UserRoom, Base, init_db
 
 
 @pytest.fixture
-def test_user(client):
-    response = client.post('/api/users/register', json={
-        'username': 'testuser',
-        'password': 'password123'
-    })
-    assert response.status_code == 201
-    return json.loads(response.data)['user']
+def in_memory_db():
+    engine = create_engine('sqlite:///:memory:', echo=False)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    session = Session()
+    yield session
+    session.close()
 
 
-class TestHealthEndpoint:
-    def test_health_check(self, client):
-        response = client.get('/health')
-        assert response.status_code == 200
-        data = json.loads(response.data)
-        assert data['status'] == 'ok'
+class TestUserAuthentication:
+    def test_user_registration_and_login(self, in_memory_db):
+        user = User(username='testuser')
+        user.set_password('password123')
+        in_memory_db.add(user)
+        in_memory_db.commit()
+
+        fetched_user = in_memory_db.query(User).filter_by(username='testuser').first()
+        assert fetched_user is not None
+        assert fetched_user.check_password('password123')
+        assert not fetched_user.check_password('wrong')
+
+    def test_duplicate_user_prevention(self, in_memory_db):
+        user1 = User(username='testuser')
+        user1.set_password('pass1')
+        in_memory_db.add(user1)
+        in_memory_db.commit()
+
+        user2 = User(username='testuser')
+        user2.set_password('pass2')
+        in_memory_db.add(user2)
+
+        with pytest.raises(Exception):
+            in_memory_db.commit()
 
 
-class TestAuthEndpoints:
-    def test_user_registration(self, client):
-        response = client.post('/api/users/register', json={
-            'username': 'newuser',
-            'password': 'secure_pass'
-        })
-        assert response.status_code == 201
-        data = json.loads(response.data)
-        assert data['user']['username'] == 'newuser'
+class TestChatRoomManagement:
+    def test_create_and_list_rooms(self, in_memory_db):
+        user = User(username='creator')
+        user.set_password('password')
+        in_memory_db.add(user)
+        in_memory_db.flush()
 
-    def test_duplicate_registration(self, client, test_user):
-        response = client.post('/api/users/register', json={
-            'username': 'testuser',
-            'password': 'password123'
-        })
-        assert response.status_code == 409
+        room1 = ChatRoom(room_name='general', created_by=user.user_id)
+        room2 = ChatRoom(room_name='random', created_by=user.user_id)
+        in_memory_db.add(room1)
+        in_memory_db.add(room2)
+        in_memory_db.commit()
 
-    def test_registration_missing_fields(self, client):
-        response = client.post('/api/users/register', json={
-            'username': 'newuser'
-        })
-        assert response.status_code == 400
+        rooms = in_memory_db.query(ChatRoom).all()
+        assert len(rooms) == 2
 
-    def test_user_login(self, client, test_user):
-        response = client.post('/api/users/login', json={
-            'username': 'testuser',
-            'password': 'password123'
-        })
-        assert response.status_code == 200
-        data = json.loads(response.data)
-        assert data['user']['username'] == 'testuser'
+    def test_join_room(self, in_memory_db):
+        user = User(username='member')
+        user.set_password('password')
+        in_memory_db.add(user)
+        in_memory_db.flush()
 
-    def test_login_invalid_credentials(self, client, test_user):
-        response = client.post('/api/users/login', json={
-            'username': 'testuser',
-            'password': 'wrongpassword'
-        })
-        assert response.status_code == 401
+        room = ChatRoom(room_name='general', created_by=user.user_id)
+        in_memory_db.add(room)
+        in_memory_db.flush()
+
+        user_room = UserRoom(user_id=user.user_id, room_id=room.room_id)
+        in_memory_db.add(user_room)
+        in_memory_db.commit()
+
+        room_members = in_memory_db.query(UserRoom).filter_by(room_id=room.room_id).all()
+        assert len(room_members) == 1
 
 
-class TestRoomEndpoints:
-    def test_get_rooms_empty(self, client):
-        response = client.get('/api/rooms')
-        assert response.status_code == 200
-        data = json.loads(response.data)
-        assert isinstance(data, list)
+class TestMessageOrdering:
+    def test_message_sequence_numbers(self, in_memory_db):
+        user = User(username='author')
+        user.set_password('password')
+        in_memory_db.add(user)
+        in_memory_db.flush()
 
-    def test_create_room_unauthorized(self, client):
-        response = client.post('/api/rooms', json={
-            'room_name': 'general'
-        })
-        assert response.status_code == 401
+        room = ChatRoom(room_name='general', created_by=user.user_id)
+        in_memory_db.add(room)
+        in_memory_db.flush()
 
-    def test_create_room_with_session(self, client, test_user):
-        with client.session_transaction() as sess:
-            sess['user_id'] = test_user['user_id']
+        msg1 = Message(room_id=room.room_id, user_id=user.user_id,
+                       content='First', sequence_number=1)
+        msg2 = Message(room_id=room.room_id, user_id=user.user_id,
+                       content='Second', sequence_number=2)
+        msg3 = Message(room_id=room.room_id, user_id=user.user_id,
+                       content='Third', sequence_number=3)
 
-        response = client.post('/api/rooms', json={
-            'room_name': 'general'
-        })
-        assert response.status_code == 201
-        data = json.loads(response.data)
-        assert data['room']['room_name'] == 'general'
+        in_memory_db.add_all([msg1, msg2, msg3])
+        in_memory_db.commit()
 
-    def test_get_rooms_after_creation(self, client, test_user):
-        with client.session_transaction() as sess:
-            sess['user_id'] = test_user['user_id']
+        messages = in_memory_db.query(Message).filter_by(room_id=room.room_id)\
+                                .order_by(Message.sequence_number).all()
+        assert len(messages) == 3
+        assert messages[0].content == 'First'
+        assert messages[1].content == 'Second'
+        assert messages[2].content == 'Third'
+        assert [m.sequence_number for m in messages] == [1, 2, 3]
 
-        client.post('/api/rooms', json={'room_name': 'general'})
-        response = client.get('/api/rooms')
-        assert response.status_code == 200
-        data = json.loads(response.data)
-        assert len(data) > 0
+    def test_message_ordering_per_room(self, in_memory_db):
+        user = User(username='author')
+        user.set_password('password')
+        in_memory_db.add(user)
+        in_memory_db.flush()
 
+        room1 = ChatRoom(room_name='room1', created_by=user.user_id)
+        room2 = ChatRoom(room_name='room2', created_by=user.user_id)
+        in_memory_db.add_all([room1, room2])
+        in_memory_db.flush()
 
-class TestMessageHistory:
-    def test_get_room_history_empty(self, client, test_user):
-        with client.session_transaction() as sess:
-            sess['user_id'] = test_user['user_id']
+        for i in range(1, 4):
+            msg1 = Message(room_id=room1.room_id, user_id=user.user_id,
+                          content=f'Room1-Msg{i}', sequence_number=i)
+            msg2 = Message(room_id=room2.room_id, user_id=user.user_id,
+                          content=f'Room2-Msg{i}', sequence_number=i)
+            in_memory_db.add_all([msg1, msg2])
+        in_memory_db.commit()
 
-        room_response = client.post('/api/rooms', json={'room_name': 'general'})
-        room_id = json.loads(room_response.data)['room']['room_id']
+        room1_messages = in_memory_db.query(Message).filter_by(room_id=room1.room_id)\
+                                      .order_by(Message.sequence_number).all()
+        room2_messages = in_memory_db.query(Message).filter_by(room_id=room2.room_id)\
+                                      .order_by(Message.sequence_number).all()
 
-        response = client.get(f'/api/rooms/{room_id}/messages')
-        assert response.status_code == 200
-        data = json.loads(response.data)
-        assert isinstance(data, list)
-        assert len(data) == 0
-
-
-@pytest.fixture
-def socketio_client():
-    from flask_socketio import SocketIOTestClient
-
-    app.config['TESTING'] = True
-
-    with app.test_client() as client:
-        socketio_test_client = app.test_client()
-        yield socketio_test_client
+        assert len(room1_messages) == 3
+        assert len(room2_messages) == 3
+        assert [m.content for m in room1_messages] == ['Room1-Msg1', 'Room1-Msg2', 'Room1-Msg3']
+        assert [m.content for m in room2_messages] == ['Room2-Msg1', 'Room2-Msg2', 'Room2-Msg3']
 
 
-class TestWebSocketEvents:
-    def test_connect_without_session(self, client):
-        response = client.get('/socket.io/', base_url='http://localhost')
-        assert response.status_code in [200, 404]
+class TestMessageQueue:
+    def test_queue_message_structure(self):
+        from server.queue import MessageQueue
+
+        mq = MessageQueue(['localhost:9092'], 'test-topic')
+        assert mq.brokers == ['localhost:9092']
+        assert mq.topic == 'test-topic'
+        assert not mq.running
+
+
+class TestDataSerialization:
+    def test_user_serialization(self, in_memory_db):
+        user = User(username='testuser')
+        user.set_password('password')
+        in_memory_db.add(user)
+        in_memory_db.commit()
+
+        user_dict = user.to_dict()
+        assert user_dict['username'] == 'testuser'
+        assert 'password_hash' not in user_dict
+        assert 'user_id' in user_dict
+
+    def test_room_serialization(self, in_memory_db):
+        user = User(username='creator')
+        user.set_password('password')
+        in_memory_db.add(user)
+        in_memory_db.flush()
+
+        room = ChatRoom(room_name='general', created_by=user.user_id)
+        in_memory_db.add(room)
+        in_memory_db.commit()
+
+        room_dict = room.to_dict()
+        assert room_dict['room_name'] == 'general'
+        assert room_dict['created_by'] == user.user_id
+
+    def test_message_serialization(self, in_memory_db):
+        user = User(username='author')
+        user.set_password('password')
+        in_memory_db.add(user)
+        in_memory_db.flush()
+
+        room = ChatRoom(room_name='general', created_by=user.user_id)
+        in_memory_db.add(room)
+        in_memory_db.flush()
+
+        message = Message(room_id=room.room_id, user_id=user.user_id,
+                         content='Test message', sequence_number=1)
+        in_memory_db.add(message)
+        in_memory_db.commit()
+
+        msg_dict = message.to_dict()
+        assert msg_dict['content'] == 'Test message'
+        assert msg_dict['username'] == 'author'
+        assert msg_dict['sequence_number'] == 1

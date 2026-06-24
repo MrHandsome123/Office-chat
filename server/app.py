@@ -8,9 +8,9 @@ from sqlalchemy.orm import sessionmaker
 from datetime import datetime
 import json
 
-from config import Config
-from models import init_db, get_session, User, ChatRoom, Message, UserRoom
-from queue import MessageQueue
+from server.config import Config
+from server.models import init_db, get_session, User, ChatRoom, Message, UserRoom
+from server.queue import MessageQueue
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
