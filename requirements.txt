@@ -1,0 +1,11 @@
+flask==3.0.0
+flask-socketio==5.3.5
+python-socketio==5.9.0
+sqlalchemy==2.0.23
+psycopg2-binary==2.9.9
+kafka-python==2.0.2
+python-dotenv==1.0.0
+werkzeug==3.0.1
+pytest==7.4.3
+pytest-asyncio==0.21.1
+requests==2.31.0
